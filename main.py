@@ -7,9 +7,36 @@ import re
 import readline  # noqa: F401
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 import requests
 from dataclasses import dataclass
+
+USE_GUI = True
+LOG_LEVEL = logging.INFO
+# note for latin text (most shell) where roughly 4 char=1 token,
+# but for cjk text about 1.5 char=1 token
+SHELL_RESULT_TRUNC = 20000
+
+
+class GUI:
+    # considerations: tkinter is dependency-free but too crude. pyside6 is more heavy-duty,
+    # zenity is feature-rich, but requires subprocess and linux-specific.
+    def ask_file():
+        # zenity file selection gives a trailing newline.
+        return subprocess.run(
+            ["zenity", "--file-selection"],
+            capture_output=True,
+            check=False,
+            text=True,
+        ).stdout.strip()
+
+    def ask_text():
+        return subprocess.run(
+            ["zenity", "--text-info", "--editable"],
+            capture_output=True,
+            check=False,
+            text=True,
+        ).stdout
 
 
 def init_context() -> list[dict[str, str]]:
@@ -87,10 +114,10 @@ def process_model_output(output: str):
             print(msg_tail)
         # NOTE using check=true will raise exception on error, making shell_result_obj invalid.
         # but the agent needs to see the error message, so check=false makes this more intuitive.
-        if ALLOW_SHELL:
-            shell_output = exec_shell(cmd)
-        else:
+        if "allow_shell" in config["agent"] and config["agent"]["allow_shell"] is False:
             shell_output = "sorry, shell is not permitted in this environment."
+        else:
+            shell_output = exec_shell(cmd)
         cur_state.context.append({"role": "user", "content": "[SHELL]" + shell_output})
     else:
         cur_state.should_generate = False
@@ -98,35 +125,96 @@ def process_model_output(output: str):
         print(out_str)
 
 
-def trunc_context(mode="keep_last_n", **kw):
+def iter_context(
+    op: Callable[[str], str] | str,
+    cond: Callable[[str], bool] | None = None,
+    text_only=True,
+):
+    # mainly for truncating purposes.
+    if isinstance(op, str) and cond is None:
+        logger.warning(
+            "calling iter_context with arguments that will fill all context with same text!! ignored."
+        )
+        return
+    for msg in cur_state.context:
+        if msg["role"] != "system":  # don't touch sysprompt!!
+            if isinstance(msg["content"], str) or not text_only:
+                if cond is None or cond(msg["content"]):
+                    if isinstance(op, str):
+                        msg["content"] = op
+                    else:
+                        msg["content"] = op(msg["content"])
+
+
+def trunc_context(*args: str):
     # a very crude impl to truncate the context, but any act of modifying the context should require caution.
-    if mode == "keep_last_n":
-        n_keep = kw.get("n_keep", 10)
-        if n_keep <= 1:
-            logger.warning(
-                "invalid value for truncation. at least 2 items should be kept (1 user + 1 assistant)"
+    # when in doubt, use save to inspect context.
+    # no default, but passing a single integer counts as "keep last n messages"
+    if len(args) == 0:
+        logger.warning("truncation is called without arguments. ignoring.")
+        return
+    match args[0]:
+        case "image":
+            # in effect, this is truncating all list-messages (for now)
+            iter_context(
+                "<image truncated>", lambda msg: isinstance(msg, list), text_only=False
             )
-            return
-        if n_keep % 2 != 0:
-            logger.warning("n_keep for keep_last_n truncation is not even.")
-        system_msg = [msg for msg in cur_state.context if msg["role"] == "system"]
-        keep_msg = cur_state.context[-n_keep:]
-        notice_msg = [
-            {"role": "user", "content": "[SYSTEM] earlier context has been discarded."}
-        ]
-        stash_msg = [cur_state.context[cur_state.idx_stash]]
-        cur_state.context = system_msg + stash_msg + notice_msg + keep_msg
-        t = str(keep_msg[0]["content"])
-        if len(t) > 100:
-            t = t[:100] + "..."
-        logger.info("context truncated to message:\n" + t)
-    elif mode == "trunc_shell":
-        for msg in cur_state.context:
-            if msg["content"].startswith("[SHELL]"):
-                msg["content"] = "[SHELL] <truncated>"
-        logger.info("all shell outputs removed.")
-    else:
-        logger.warning("invalid mode for trunc command: " + mode)
+        case "shell":
+            iter_context("[SHELL] <truncated>", lambda msg: msg.startswith("[SHELL]"))
+            logger.info("all shell outputs removed.")
+        case "shellcom":
+            # for cases when the model outputs long heredocs that will otherwise
+            # stick in the context for long.
+            iter_context(
+                lambda msg: re.sub(
+                    r"(?s)\[RUN\](.*?)\[/RUN\]", "<shell command truncated>", msg
+                )
+            )
+            logger.info("all shell commands removed.")
+        case "length":
+            # truncate any (text) message above a certain length. should be handy.
+            if len(args) < 2:
+                logger.warning('invalid arguments to "trunc length"')
+                return
+            trunc_len = int(args[1])
+            if trunc_len < 50:
+                logger.warning(
+                    f"unreasonably short trunc length: {trunc_len}, ignored."
+                )
+                return
+            iter_context(
+                lambda msg: msg[:trunc_len] + "...<truncated>",
+                lambda msg: len(msg) > trunc_len,
+            )
+            logger.info(f"truncating messages to length: {trunc_len}")
+        case _:
+            if args[0].isdigit():
+                n_keep = int(args[0])
+                if n_keep <= 1:
+                    logger.warning(
+                        "invalid value for truncation.at least 2 items should be kept (1 user + 1 assistant)"
+                    )
+                    return
+                if n_keep % 2 != 0:
+                    logger.warning("n_keep for keep_last_n truncation is not even.")
+                system_msg = [
+                    msg for msg in cur_state.context if msg["role"] == "system"
+                ]
+                keep_msg = cur_state.context[-n_keep:]
+                notice_msg = [
+                    {
+                        "role": "user",
+                        "content": "[SYSTEM] earlier context has been discarded.",
+                    }
+                ]
+                stash_msg = [cur_state.context[cur_state.idx_stash]]
+                cur_state.context = system_msg + stash_msg + notice_msg + keep_msg
+                t = str(keep_msg[0]["content"])
+                if len(t) > 100:
+                    t = t[:100] + "..."
+                logger.info("context truncated to message:\n" + t)
+            else:
+                logger.warning("invalid mode for trunc command: " + args[0])
 
 
 def handle_user_command(cmdtext: str):
@@ -150,33 +238,37 @@ def handle_user_command(cmdtext: str):
             print(cur_state.token_stats)
         case "mline":
             # multiline input
-            print("please input heredoc-like text, end with EOF")
-            user_input_mline = ""
-            line = input()
-            while line != "EOF":
-                user_input_mline += line + "\n"
+            if USE_GUI:
+                user_input_mline = GUI.ask_text()
+                if user_input_mline == "":
+                    logger.info("multiline input cancelled")
+                    return
+                else:
+                    print(">" + user_input_mline)
+            else:
+                print("please input heredoc-like text, end with EOF")
+                user_input_mline = ""
                 line = input()
+                while line != "EOF":
+                    user_input_mline += line + "\n"
+                    line = input()
             cur_state.context.append({"role": "user", "content": user_input_mline})
             cur_state.should_generate = True
         case "trunc":
-            if len(args) == 0:
-                logger.warning("cannot parse.")
-                return
-            if args[0] == "shell":
-                trunc_context("trunc_shell")
-            else:
-                if args[0].isdigit():
-                    trunc_context(n_keep=int(args[0]))
-                else:
-                    logger.warning("cannot parse.")
-                    return
+            trunc_context(*args)
         case "image":
             # in doc examples the message included a text query accompanying the image,
             # but possibly not need
             # msg="[image]"
             # also, this action is supposed to be "included an external data to chat",
             # so "should generate" is not set to true after.
-            fname = "image.png" if len(args) == 0 else args[0]
+            if USE_GUI:
+                fname = GUI.ask_file()
+                if fname == "":
+                    logger.info("file selection cancelled.")
+                    return
+            else:
+                fname = "image.png" if len(args) == 0 else args[0]
             with open(fname, "rb") as f:
                 base64_str = base64.b64encode(f.read()).decode("utf-8")
             cur_state.context.append(
@@ -243,10 +335,6 @@ class CurrentState:
 
 if __name__ == "__main__":
     # setting up
-    LOG_LEVEL = logging.INFO
-    # note for latin text (most shell) where roughly 4 char=1 token,
-    # but for cjk text about 1.5 char=1 token
-    SHELL_RESULT_TRUNC = 20000
     parser = argparse.ArgumentParser()
     parser.add_argument("-c", "--config")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -263,9 +351,6 @@ if __name__ == "__main__":
         prompt_macro = {}
     if args.verbose:
         LOG_LEVEL = logging.DEBUG
-    ALLOW_SHELL = True
-    if "allow_shell" in config["agent"] and config["agent"]["allow_shell"] is False:
-        ALLOW_SHELL = False
 
     # the core idea is, the system prompt is, concating a series of text files...
     # but that was the idea that the prompt should be tuned by the ai itself as appropriate,
