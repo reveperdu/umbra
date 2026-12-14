@@ -18,7 +18,8 @@ LOG_LEVEL = logging.INFO
 SHELL_RESULT_TRUNC = 20000
 
 
-class GUI:
+class gui:
+    # this should be composable, so ideally a file-module, but i want single-file, so a dummy class.
     # considerations: tkinter is dependency-free but too crude. pyside6 is more heavy-duty,
     # zenity is feature-rich, but requires subprocess and linux-specific.
     def ask_file():
@@ -37,6 +38,16 @@ class GUI:
             check=False,
             text=True,
         ).stdout
+
+
+class agent_tools:
+    keywords = "load_image"
+
+    def call(cmdtext: str):
+        action, *args = cmdtext.split()
+        if action == "load_image":
+            fname = "image.png" if len(args) == 0 else args[0]
+            context_append_image(fname)
 
 
 def init_context() -> list[dict[str, str]]:
@@ -109,16 +120,25 @@ def process_model_output(output: str):
         msg_head, cmd, msg_tail = output[: mo.start()], mo[1], output[mo.end() :]
         if msg_head:
             print(msg_head)
-        logger.info("shell: " + cmd)
+        if cmd.split()[0] in agent_tools.keywords:
+            logger.info("tool call: "+cmd)
+            agent_tools.call(cmd)
+        else:
+            # NOTE using check=true will raise exception on error, making shell_result_obj invalid.
+            # but the agent needs to see the error message, so check=false makes this more intuitive.
+            if (
+                "allow_shell" in config["agent"]
+                and config["agent"]["allow_shell"] is False
+            ):
+                shell_output = "sorry, shell is not permitted in this environment."
+            else:
+                logger.info("shell: " + cmd)
+                shell_output = exec_shell(cmd)
+            cur_state.context.append(
+                {"role": "user", "content": "[SHELL]" + shell_output}
+            )
         if msg_tail:
             print(msg_tail)
-        # NOTE using check=true will raise exception on error, making shell_result_obj invalid.
-        # but the agent needs to see the error message, so check=false makes this more intuitive.
-        if "allow_shell" in config["agent"] and config["agent"]["allow_shell"] is False:
-            shell_output = "sorry, shell is not permitted in this environment."
-        else:
-            shell_output = exec_shell(cmd)
-        cur_state.context.append({"role": "user", "content": "[SHELL]" + shell_output})
     else:
         cur_state.should_generate = False
         out_str = "\n" + output + "\n"
@@ -217,6 +237,45 @@ def trunc_context(*args: str):
                 logger.warning("invalid mode for trunc command: " + args[0])
 
 
+def context_append_image(path: str, text_msg: None | str = None):
+    # accepts both filename and dirname
+    # the need to load multiple images is from the potential of optical compression,
+    # in working with long text.
+    logger.info("reading image(s) from: "+path )
+    mm_content = []  # mm=multimodal
+    if os.path.isdir(path):
+        with os.scandir(path) as entries:
+            files = [
+                e.path
+                for e in entries
+                if e.path.endswith((".png", ".jpg", ".jpeg", ".webp"))
+            ]
+    else:
+        files = [path]
+    for fname in files:
+        with open(fname, "rb") as f:
+            base64_str = base64.b64encode(f.read()).decode("utf-8")
+            mm_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{base64_str}"},
+                }
+            )
+    if isinstance(text_msg, str):
+        mm_content.append(
+            {
+                "type": "text",
+                "text": text_msg,
+            }
+        )
+    cur_state.context.append(
+        {
+            "role": "user",
+            "content": mm_content,
+        }
+    )
+
+
 def handle_user_command(cmdtext: str):
     if not cmdtext.strip():
         logger.warning("empty command. doing nothing.")
@@ -239,7 +298,7 @@ def handle_user_command(cmdtext: str):
         case "mline":
             # multiline input
             if USE_GUI:
-                user_input_mline = GUI.ask_text()
+                user_input_mline = gui.ask_text()
                 if user_input_mline == "":
                     logger.info("multiline input cancelled")
                     return
@@ -262,26 +321,14 @@ def handle_user_command(cmdtext: str):
             # msg="[image]"
             # also, this action is supposed to be "included an external data to chat",
             # so "should generate" is not set to true after.
-            if USE_GUI:
-                fname = GUI.ask_file()
+            if len(args) == 0 and USE_GUI:
+                fname = gui.ask_file()
                 if fname == "":
                     logger.info("file selection cancelled.")
                     return
             else:
                 fname = "image.png" if len(args) == 0 else args[0]
-            with open(fname, "rb") as f:
-                base64_str = base64.b64encode(f.read()).decode("utf-8")
-            cur_state.context.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{base64_str}"},
-                        }
-                    ],
-                }
-            )
+            context_append_image(fname)
         case "stash":
             tmp = cur_state.context[cur_state.idx_stash]["content"]
             # tmp used for clarity, but note it does not hold a reference due to how python works
@@ -300,7 +347,7 @@ def handle_user_command(cmdtext: str):
                 cur_state.context.append({"role": "user", "content": prompt_macro[cmd]})
                 cur_state.should_generate = True
             else:
-                logger.info("command not found:" + cmd)
+                logger.info("command not found: " + cmd)
 
 
 def mainloop():
