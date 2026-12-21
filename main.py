@@ -68,7 +68,12 @@ def init_context() -> list[dict[str, str]]:
 
 def record_usage(usage_data: dict):
     tstat = cur_state.token_stats
-    cache = usage_data["prompt_tokens_details"]["cached_tokens"]
+    if "prompt_tokens_details" in usage_data:
+        cache = usage_data["prompt_tokens_details"]["cached_tokens"]
+    else:
+        # in google's oai api, when input misses cache entirely
+        # (ie. cache=0), "prompt_tokens_details" is not returned?
+        cache = 0
     tstat["cache"] += cache
     tstat["input"] += usage_data["prompt_tokens"] - cache
     tstat["output"] += usage_data["completion_tokens"]
